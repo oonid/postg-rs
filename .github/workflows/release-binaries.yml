@@ -90,14 +90,15 @@ jobs:
         run: |
           cargo build --release --target x86_64-unknown-linux-gnu
           cp target/x86_64-unknown-linux-gnu/release/postg ./postg
-          tar -czf postg-${{ github.ref_name }}-x86_64-linux.tar.gz postg
+          # "/" in branch names (manual test runs) would become a path; tags are unaffected
+          tar -czf "postg-${GITHUB_REF_NAME//\//-}-x86_64-linux.tar.gz" postg
           rm postg
 
       - name: Build postg CLI (aarch64)
         run: |
           cross build --release --target aarch64-unknown-linux-gnu
           cp target/aarch64-unknown-linux-gnu/release/postg ./postg
-          tar -czf postg-${{ github.ref_name }}-aarch64-linux.tar.gz postg
+          tar -czf "postg-${GITHUB_REF_NAME//\//-}-aarch64-linux.tar.gz" postg
           rm postg
 
       - name: Upload Binaries to GitHub Release
