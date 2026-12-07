@@ -173,7 +173,9 @@ jobs:
           find "${BUNDLE}" -type f \( -name "*.dylib" -o -perm +111 \) -exec strip -x {} \; 2>/dev/null || true
 
           touch "${BUNDLE}/.extracted"
-          "${BUNDLE}/bin/postgres" --version > "${BUNDLE}/.pg_version" 2>/dev/null || true
+          # Smoke test: fail (rather than ship a broken bundle) if postgres cannot start
+          "${BUNDLE}/bin/postgres" --version
+          "${BUNDLE}/bin/postgres" --version | grep -oE '[0-9]+\.[0-9]+' > "${BUNDLE}/.pg_version"
 
           # Package
           mkdir -p dist
@@ -217,14 +219,15 @@ jobs:
         id: version
         run: |
           # Extract full version from one of the archives
-          mkdir -p /tmp/peek
-          tar xzf artifacts/postgresql-*.tar.gz -C /tmp/peek .pg_version 2>/dev/null || true
-          PG_FULL=$(cat /tmp/peek/.pg_version 2>/dev/null || echo "${{ env.PG_MAJOR }}.0")
+          # Read from the vanilla Linux x86_64 archive (always built; release requires linux success)
+          PG_FULL=$(tar xzf "artifacts/postgresql-${PG_MAJOR}-x86_64-unknown-linux-gnu.tar.gz" -O ./.pg_version)
+          [ -n "$PG_FULL" ] || { echo "could not read .pg_version" >&2; exit 1; }
           echo "pg_version=${PG_FULL}" >> "$GITHUB_OUTPUT"
 
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: pg-${{ steps.version.outputs.pg_version }}
+          make_latest: false   # keep the latest-release badge on the postg crate releases (v*)
           name: PostgreSQL ${{ steps.version.outputs.pg_version }}
           body: |
             Portable PostgreSQL ${{ steps.version.outputs.pg_version }} binaries.
