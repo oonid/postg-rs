@@ -145,37 +145,77 @@ jobs:
           cp -a "${INSTALL}/lib/"* "${BUNDLE}/lib/"
           cp -a "${INSTALL}/share/"* "${BUNDLE}/share/"
 
-          # Bundle Homebrew dylibs that PG links against
-          for bin in "${BUNDLE}/bin/postgres" "${BUNDLE}/bin/initdb" "${BUNDLE}/bin/pg_ctl" "${BUNDLE}/bin/psql"; do
-            otool -L "$bin" 2>/dev/null | grep -E '/opt/homebrew|/usr/local/opt' | awk '{print $1}' | while read -r dylib; do
-              if [ -f "$dylib" ]; then
-                DYLIB_NAME=$(basename "$dylib")
-                cp -L "$dylib" "${BUNDLE}/lib/${DYLIB_NAME}" 2>/dev/null || true
-                install_name_tool -change "$dylib" "@executable_path/../lib/${DYLIB_NAME}" "$bin" 2>/dev/null || true
-              fi
+          # Every Mach-O file in the bundle (executables, libpq, extension modules)
+          macho_files() {
+            find "${BUNDLE}/bin" "${BUNDLE}/lib" -type f | while read -r f; do
+              file -b "$f" | grep -q 'Mach-O' && echo "$f"
+            done
+          }
+          # Dependencies that live outside the bundle: Homebrew, or PG's own build prefix
+          is_external() { case "$1" in /opt/homebrew/*|/usr/local/*|*/pg-install/*) return 0;; esac; return 1; }
+
+          # 1. Copy needed dylibs into lib/, including the dylibs *they* need,
+          #    until nothing new turns up. Homebrew links siblings as
+          #    @loader_path/X or @rpath/X (e.g. libicuuc -> libicudata), so those
+          #    are resolved against the directory the parent dylib came from.
+          ORIGINS="${RUNNER_TEMP}/dylib-origins"   # lines: "<name> <source dir>"
+          : > "${ORIGINS}"
+          while :; do
+            added=0
+            for f in $(macho_files); do
+              origin=$(awk -v n="$(basename "$f")" '$1==n {print $2}' "${ORIGINS}")
+              for dep in $(otool -L "$f" | tail -n +2 | awk '{print $1}'); do
+                case "$dep" in
+                  @loader_path/*|@rpath/*) [ -n "$origin" ] || continue; src="${origin}/${dep#*/}" ;;
+                  *) is_external "$dep" || continue; src="$dep" ;;
+                esac
+                name=$(basename "$dep")
+                [ -e "${BUNDLE}/lib/${name}" ] && continue
+                [ -f "$src" ] || { echo "missing dependency $src (needed by $f)" >&2; exit 1; }
+                cp -L "$src" "${BUNDLE}/lib/${name}"
+                chmod u+w "${BUNDLE}/lib/${name}"
+                echo "${name} $(dirname "$src")" >> "${ORIGINS}"
+                echo "bundled ${src}"
+                added=1
+              done
+            done
+            [ "$added" = 1 ] || break
+          done
+
+          # 2. Point every reference at the bundled copy
+          for f in $(macho_files); do
+            case "$f" in "${BUNDLE}/bin/"*) prefix="@executable_path/../lib" ;; *) prefix="@loader_path" ;; esac
+            case "$f" in *.dylib) install_name_tool -id "@rpath/$(basename "$f")" "$f" ;; esac
+            for dep in $(otool -L "$f" | tail -n +2 | awk '{print $1}'); do
+              case "$dep" in
+                @rpath/*) install_name_tool -change "$dep" "${prefix}/${dep#@rpath/}" "$f" ;;
+                *) if is_external "$dep"; then install_name_tool -change "$dep" "${prefix}/$(basename "$dep")" "$f"; fi ;;
+              esac
             done
           done
 
-          # Fix dylib internal references too
-          for lib in "${BUNDLE}/lib/"*.dylib; do
-            [ -f "$lib" ] || continue
-            LIB_NAME=$(basename "$lib")
-            install_name_tool -id "@rpath/${LIB_NAME}" "$lib" 2>/dev/null || true
-            otool -L "$lib" 2>/dev/null | grep -E '/opt/homebrew|/usr/local/opt' | awk '{print $1}' | while read -r dep; do
-              DEP_NAME=$(basename "$dep")
-              if [ -f "${BUNDLE}/lib/${DEP_NAME}" ]; then
-                install_name_tool -change "$dep" "@loader_path/${DEP_NAME}" "$lib" 2>/dev/null || true
-              fi
-            done
+          # 3. Strip, then re-sign: both invalidate the code signature, and
+          #    Apple Silicon refuses to run unsigned code
+          for f in $(macho_files); do
+            strip -x "$f" 2>/dev/null || true
+            codesign --force --sign - "$f"
           done
 
-          # Strip debug symbols
-          find "${BUNDLE}" -type f \( -name "*.dylib" -o -perm +111 \) -exec strip -x {} \; 2>/dev/null || true
+          # 4. Verify nothing still points outside the bundle
+          bad=0
+          for f in $(macho_files); do
+            for dep in $(otool -L "$f" | tail -n +2 | awk '{print $1}'); do
+              if is_external "$dep"; then echo "::error::$f still links $dep"; bad=1; fi
+            done
+          done
+          [ "$bad" = 0 ]
+
+          # 5. Smoke test: fail rather than ship a broken bundle
+          "${BUNDLE}/bin/postgres" --version
+          "${BUNDLE}/bin/initdb" -D "${RUNNER_TEMP}/smoke-data" -U postgres --auth=trust -E UTF8 --locale=C --locale-provider=icu --icu-locale=en > /dev/null
 
           touch "${BUNDLE}/.extracted"
-          # Smoke test: fail (rather than ship a broken bundle) if postgres cannot start
-          "${BUNDLE}/bin/postgres" --version
-          "${BUNDLE}/bin/postgres" --version | grep -oE '[0-9]+\.[0-9]+' > "${BUNDLE}/.pg_version"
+          "${BUNDLE}/bin/postgres" --version | grep -oE '[0-9]+\.[0-9]+' | head -n1 > "${BUNDLE}/.pg_version"
 
           # Package
           mkdir -p dist
@@ -220,7 +260,7 @@ jobs:
         run: |
           # Extract full version from one of the archives
           # Read from the vanilla Linux x86_64 archive (always built; release requires linux success)
-          PG_FULL=$(tar xzf "artifacts/postgresql-${PG_MAJOR}-x86_64-unknown-linux-gnu.tar.gz" -O ./.pg_version)
+          PG_FULL=$(tar xzf "artifacts/postgresql-${PG_MAJOR}-x86_64-unknown-linux-gnu.tar.gz" -O ./.pg_version | head -n1)
           [ -n "$PG_FULL" ] || { echo "could not read .pg_version" >&2; exit 1; }
           echo "pg_version=${PG_FULL}" >> "$GITHUB_OUTPUT"
 

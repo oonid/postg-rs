@@ -150,7 +150,7 @@ for PG_MAJOR in $PG_MAJORS; do
   find "${BUNDLE}/bin/" "${BUNDLE}/lib/" -type f -exec strip --strip-unneeded {} 2>/dev/null \;
 
   echo "--- Step 6: Writing metadata ---"
-  PG_FULL_VERSION=$("${BUNDLE}/bin/postgres" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' || echo "${PG_MAJOR}")
+  PG_FULL_VERSION=$("${BUNDLE}/bin/postgres" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 || echo "${PG_MAJOR}")
   echo "${PG_FULL_VERSION}" > "${BUNDLE}/.pg_version"
   touch "${BUNDLE}/.extracted"
 
