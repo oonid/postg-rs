@@ -78,14 +78,20 @@ jobs:
           name: pg-${{ env.PG_MAJOR }}-${{ matrix.target }}
           path: dist/*.tar.gz
 
-  # macOS: compile from source on GitHub-hosted runners
+  # macOS: compile from source on GitHub-hosted runners.
+  # Optional: a macOS failure must not block the Linux release.
+  # macos-13 (Dec 2025) and macos-14 (Nov 2026) are retired; macos-15-intel is
+  # GitHub's last x86_64 image (supported until Aug 2027).
   macos:
+    continue-on-error: true
+    timeout-minutes: 90
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - runner: macos-14          # Apple Silicon (M1)
+          - runner: macos-15          # Apple Silicon
             target: aarch64-apple-darwin
-          - runner: macos-13          # Intel
+          - runner: macos-15-intel    # Intel
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     steps:
@@ -101,7 +107,7 @@ jobs:
         run: |
           # Fetch latest minor version for this major
           PG_FULL=$(curl -fsSL "https://www.postgresql.org/versions.json" | \
-            python3 -c "import json,sys; vs=[v for v in json.load(sys.stdin) if v['major']==${PG_MAJOR}]; print(vs[0]['latestMinor'])" 2>/dev/null || echo "${PG_MAJOR}.0")
+            python3 -c "import json,sys; vs=[v for v in json.load(sys.stdin) if v['major']=='${PG_MAJOR}']; print(vs[0]['major'] + '.' + vs[0]['latestMinor'])" 2>/dev/null || echo "${PG_MAJOR}.0")
 
           echo "Building PostgreSQL ${PG_FULL}"
           curl -fsSL "https://ftp.postgresql.org/pub/source/v${PG_FULL}/postgresql-${PG_FULL}.tar.bz2" | tar xj
@@ -183,6 +189,8 @@ jobs:
 
   release:
     needs: [linux, macos]
+    # Release whenever Linux succeeded, whatever happened to macOS.
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -194,6 +202,16 @@ jobs:
         run: |
           cd artifacts
           sha256sum *.tar.gz > SHA256SUMS
+
+      - name: Detect platforms
+        id: platforms
+        run: |
+          P="Linux (x86_64, aarch64)"
+          MAC=""
+          ls artifacts/*aarch64-apple-darwin.tar.gz >/dev/null 2>&1 && MAC="aarch64"
+          ls artifacts/*x86_64-apple-darwin.tar.gz >/dev/null 2>&1 && MAC="${MAC:+$MAC, }x86_64"
+          [ -n "$MAC" ] && P="$P, macOS ($MAC)"
+          echo "list=$P" >> "$GITHUB_OUTPUT"
 
       - name: Get PG version
         id: version
@@ -211,7 +229,7 @@ jobs:
           body: |
             Portable PostgreSQL ${{ steps.version.outputs.pg_version }} binaries.
 
-            **Platforms:** Linux (x86_64, aarch64), macOS (x86_64, aarch64)
+            **Platforms:** ${{ steps.platforms.outputs.list }}
             **Source:** Official PGDG packages (Linux) / compiled from source (macOS)
             **ICU:** Included (~30MB, provides full collation support)
 
