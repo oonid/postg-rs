@@ -5,6 +5,7 @@ PG_MAJORS="${PG_MAJORS:-18 17}"
 PLATFORM="${PLATFORM:-linux/amd64}"
 OUTPUT_DIR="${OUTPUT_DIR:-./dist}"
 ENGINE="${ENGINE:-postgresql}"
+# PRUNE_IMAGES=1 removes each docker image after extraction (saves disk in CI)
 
 ARCH_LABEL="${PLATFORM#*/}"
 case "$ARCH_LABEL" in
@@ -60,6 +61,10 @@ for PG_MAJOR in $PG_MAJORS; do
   CID=$(docker create --platform "${PLATFORM}" "${IMAGE}" dummy)
   docker export "$CID" | tar -x -C "${ROOTFS}" 2>/dev/null || true
   docker rm -v "$CID" >/dev/null
+  if [ "${PRUNE_IMAGES:-0}" = "1" ]; then
+    # CI: keep at most one image on disk at a time
+    docker rmi "${IMAGE}" >/dev/null 2>&1 || true
+  fi
 
   if [ ! -f "${ROOTFS}/${PG_PATH}/bin/postgres" ]; then
     echo "ERROR: postgres binary not found in extracted image ${IMAGE}" >&2
