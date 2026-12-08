@@ -115,22 +115,7 @@ for PG_MAJOR in $PG_MAJORS; do
   fi
 
   echo "--- Step 3: Bundling shared libraries ---"
-  NEEDED_LIBS=""
-  NEEDED_LIBS=$(find "${BUNDLE}/bin/" "${BUNDLE}/lib/" -type f -executable -exec ldd {} + 2>/dev/null | awk '{print $3}' | grep "^/" || true)
-
-  SKIP_PATTERN="libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|ld-linux|libnss|libresolv"
-
-  echo "$NEEDED_LIBS" | tr ' ' '\n' | sort -u | (grep -vE "$SKIP_PATTERN" || true) | while read -r host_lib; do
-    if [ -z "$host_lib" ]; then continue; fi
-    lib_name=$(basename "$host_lib")
-    if [ ! -e "${BUNDLE}/lib/$lib_name" ]; then
-      found_lib=$(find "${ROOTFS}/usr/lib/" "${ROOTFS}/lib/" "${ROOTFS}/usr/lib64/" "${ROOTFS}/lib64/" "${ROOTFS}/${PG_PATH}/lib/" -name "$lib_name" -type f -o -name "$lib_name" -type l 2>/dev/null | head -n 1 || true)
-      if [ -n "$found_lib" ]; then
-        cp -aL "$found_lib" "${BUNDLE}/lib/" 2>/dev/null || true
-      fi
-    fi
-  done
-
+  # Commonly needed libraries, copied by name (kept as a safety net)
   for lib_dir in "${ROOTFS}/usr/lib/${DEB_ARCH}" "${ROOTFS}/lib/${DEB_ARCH}" "${ROOTFS}/usr/lib64" "${ROOTFS}/lib64"; do
     if [ -d "$lib_dir" ]; then
       for pattern in libeconf libcrypt libevent libssl libcrypto libicu libxml2 libzstd liblz4 libreadline libncurses libtinfo libgssapi libkrb5 libk5crypto libcom_err libldap liblber libunistring libidn2 libtasn1 libnettle libhogweed libgmp libffi libstdc++ libgcc_s libsasl2 libgnutls libp11-kit libkeyutils libcap libgcrypt libgpg-error liblzma libsystemd libaudit; do
@@ -140,6 +125,51 @@ for PG_MAJOR in $PG_MAJORS; do
       done
     fi
   done
+
+  # Every library the bundle needs, and the libraries those need, copied from
+  # the image itself. readelf reads the NEEDED entries of any architecture;
+  # ldd on the host only resolved libraries the host happened to have (arm64
+  # runners lack liburing, so PG 18/19 bundles shipped without it) and cannot
+  # inspect foreign-architecture binaries at all.
+  SKIP_RE='^(libc|libm|libdl|libpthread|librt|libresolv|libutil|libanl)\.so|^ld-linux|^libnss_'
+  LIB_DIRS="${ROOTFS}/usr/lib/${DEB_ARCH} ${ROOTFS}/lib/${DEB_ARCH} ${ROOTFS}/usr/lib64 ${ROOTFS}/lib64 ${ROOTFS}/usr/lib ${ROOTFS}/lib ${ROOTFS}/${PG_PATH}/lib"
+  elf_files() {
+    find "${BUNDLE}/bin/" "${BUNDLE}/lib/" -type f | while read -r f; do
+      readelf -h "$f" >/dev/null 2>&1 && echo "$f"
+    done
+  }
+  needed_libs() { readelf -d "$1" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p'; }
+
+  while :; do
+    added=0
+    for lib in $(for f in $(elf_files); do needed_libs "$f"; done | sort -u); do
+      if echo "$lib" | grep -qE "$SKIP_RE" || [ -e "${BUNDLE}/lib/$lib" ]; then continue; fi
+      # shellcheck disable=SC2086
+      found=$(find $LIB_DIRS -maxdepth 1 -name "$lib" \( -type f -o -type l \) 2>/dev/null | head -n 1 || true)
+      [ -n "$found" ] || continue   # reported below
+      cp -aL "$found" "${BUNDLE}/lib/$lib"
+      echo "bundled $lib"
+      added=1
+    done
+    [ "$added" = 1 ] || break
+  done
+
+  # Fail if postgres or a shared library still needs something not bundled.
+  # Extension modules only warn: an optional module whose dependency is
+  # missing from the image itself is unusable there too.
+  missing=0
+  for f in $(elf_files); do
+    for lib in $(needed_libs "$f"); do
+      if echo "$lib" | grep -qE "$SKIP_RE" || [ -e "${BUNDLE}/lib/$lib" ]; then continue; fi
+      name=$(basename "$f")
+      case "$f" in "${BUNDLE}/bin/"*) name="bin/$name" ;; esac
+      case "$name" in
+        bin/*|lib*.so*) echo "ERROR: $f needs $lib, which is not in the image" >&2; missing=1 ;;
+        *) echo "::warning::extension module $name needs $lib, which is not in the image" ;;
+      esac
+    done
+  done
+  [ "$missing" = 0 ] || exit 1
 
   echo "--- Step 4: Patching RPATH ---"
   find "${BUNDLE}/bin/" "${BUNDLE}/lib/" -type f \( -executable -o -name "*.so*" \) -exec sh -c '
