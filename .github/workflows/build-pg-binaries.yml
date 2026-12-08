@@ -1,25 +1,26 @@
 name: Build PostgreSQL Binaries
 
+# Weekly check that every supported PostgreSQL major version still builds and
+# passes the integration tests on every platform, so a broken upstream image
+# or runner shows up before the next release. Publishing happens only in
+# release-binaries.yml (on v* tags); this workflow publishes nothing.
+
 on:
   workflow_dispatch:
-    inputs:
-      pg_major:
-        description: 'PostgreSQL major version'
-        default: '17'
-        type: string
   schedule:
-    # Check for new PG releases weekly (Sunday 00:00 UTC)
+    # Sunday 00:00 UTC
     - cron: '0 0 * * 0'
 
 permissions:
-  contents: write
+  contents: read
 
 env:
-  PG_MAJOR: ${{ inputs.pg_major || '17' }}
+  PG_MAJORS: "19 18 17"   # keep in sync with SUPPORTED_PG_MAJORS in src/config.rs
 
 jobs:
   linux:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - platform: linux/amd64
@@ -29,6 +30,8 @@ jobs:
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
+    env:
+      PRUNE_IMAGES: "1"   # delete each docker image after extraction to save disk
     steps:
       - uses: actions/checkout@v4
 
@@ -36,249 +39,64 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq patchelf file libevent-dev libsasl2-dev
-          # Install crane
-          CRANE_VERSION="0.20.3"
-          curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v${CRANE_VERSION}/go-containerregistry_Linux_$(uname -m | sed 's/aarch64/arm64/;s/x86_64/x86_64/').tar.gz" | \
-            sudo tar -xzf - -C /usr/local/bin crane
 
-      - name: Extract PostgreSQL from Docker image
+      - name: Extract PostgreSQL from Docker images
         env:
           PLATFORM: ${{ matrix.platform }}
           OUTPUT_DIR: ./dist
         run: |
-          chmod +x scripts/extract-pg-from-docker.sh
+          for engine in postgresql postgresql-spock postgresql-pgvector; do
+            ENGINE=$engine ./scripts/extract-pg-from-docker.sh
+          done
+          ls -lh dist/*.tar.gz
 
-          # Build all three engines so the local runner has them
-          ENGINE=postgresql ./scripts/extract-pg-from-docker.sh
-          ENGINE=postgresql-spock ./scripts/extract-pg-from-docker.sh
-          ENGINE=postgresql-pgvector ./scripts/extract-pg-from-docker.sh
-
-      - name: Verify extracted binaries
+      - name: Integration tests for each major version
         run: |
-          # Quick sanity: can the binary report its version?
-          ./dist/test-run.sh || true
-          ls -lah dist/*.tar.gz
+          # Pre-extract every archive where postg looks for it
+          # (~/.cache/postg/<engine>-<major>), so the tests use these builds
+          for v in $PG_MAJORS; do
+            for engine in postgresql postgresql-spock postgresql-pgvector; do
+              dir=~/.cache/postg/$engine-$v
+              mkdir -p "$dir"
+              tar xzf "dist/$engine-$v-${{ matrix.target }}.tar.gz" -C "$dir"
+            done
+          done
 
-      - name: Smoke test with our engine
-        run: |
-          # Extract all built engines to the cache dir our tests expect
-          mkdir -p ~/.cache/postg/vanilla
-          mkdir -p ~/.cache/postg/postgresql-spock
-          mkdir -p ~/.cache/postg/postgresql-pgvector
+          for v in $PG_MAJORS; do
+            echo "::group::PostgreSQL $v"
+            POSTG_PG_MAJOR=$v cargo test -- --ignored
+            POSTG_PG_MAJOR=$v cargo test --test macro_tests
+            echo "::endgroup::"
+          done
 
-          tar xzf dist/postgresql-${PG_MAJOR}-${{ matrix.target }}.tar.gz -C ~/.cache/postg/vanilla
-          tar xzf dist/postgresql-spock-${PG_MAJOR}-${{ matrix.target }}.tar.gz -C ~/.cache/postg/postgresql-spock
-          tar xzf dist/postgresql-pgvector-${PG_MAJOR}-${{ matrix.target }}.tar.gz -C ~/.cache/postg/postgresql-pgvector
-
-          # Run the integration tests
-          cargo test -- --ignored
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pg-${{ env.PG_MAJOR }}-${{ matrix.target }}
-          path: dist/*.tar.gz
-
-  # macOS: compile from source on GitHub-hosted runners.
-  # Optional: a macOS failure must not block the Linux release.
-  # macos-13 (Dec 2025) and macos-14 (Nov 2026) are retired; macos-15-intel is
-  # GitHub's last x86_64 image (supported until Aug 2027).
+  # macOS: compile from source. Optional: GitHub's macOS (especially arm64)
+  # capacity is limited, and a macOS problem must not hide Linux results.
   macos:
     continue-on-error: true
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15          # Apple Silicon
-            target: aarch64-apple-darwin
-          - runner: macos-15-intel    # Intel
-            target: x86_64-apple-darwin
+        runner: [macos-15, macos-15-intel]   # Apple Silicon, Intel (last x86_64 image, until Aug 2027)
+        pg_major: [19, 18, 17]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
+        run: brew install openssl@3 readline icu4c lz4 zstd
+
+      - name: Build PostgreSQL ${{ matrix.pg_major }}
+        id: build
         run: |
-          brew install openssl@3 readline icu4c lz4 zstd
+          TARGET="$(uname -m | sed 's/arm64/aarch64/')-apple-darwin"
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          PG_MAJOR=${{ matrix.pg_major }} TARGET=$TARGET OUTPUT_DIR=./dist ./scripts/build-pg-macos.sh
 
-      - name: Download and compile PostgreSQL
-        env:
-          PG_MAJOR: ${{ env.PG_MAJOR }}
+      - name: Integration tests (vanilla engine)
         run: |
-          # Fetch latest minor version for this major
-          PG_FULL=$(curl -fsSL "https://www.postgresql.org/versions.json" | \
-            python3 -c "import json,sys; vs=[v for v in json.load(sys.stdin) if v['major']=='${PG_MAJOR}']; print(vs[0]['major'] + '.' + vs[0]['latestMinor'])" 2>/dev/null || echo "${PG_MAJOR}.0")
-
-          echo "Building PostgreSQL ${PG_FULL}"
-          curl -fsSL "https://ftp.postgresql.org/pub/source/v${PG_FULL}/postgresql-${PG_FULL}.tar.bz2" | tar xj
-          cd "postgresql-${PG_FULL}"
-
-          OPENSSL_PREFIX=$(brew --prefix openssl@3)
-          ICU_PREFIX=$(brew --prefix icu4c)
-          READLINE_PREFIX=$(brew --prefix readline)
-          LZ4_PREFIX=$(brew --prefix lz4)
-          ZSTD_PREFIX=$(brew --prefix zstd)
-
-          # Tell pkg-config where to find Homebrew's keg-only libraries
-          export PKG_CONFIG_PATH="${ICU_PREFIX}/lib/pkgconfig:${OPENSSL_PREFIX}/lib/pkgconfig:${LZ4_PREFIX}/lib/pkgconfig:${ZSTD_PREFIX}/lib/pkgconfig"
-
-          ./configure \
-            --prefix="$(pwd)/../pg-install" \
-            --with-openssl \
-            --with-icu \
-            --with-readline \
-            --with-lz4 \
-            --with-zstd \
-            CPPFLAGS="-I${OPENSSL_PREFIX}/include -I${ICU_PREFIX}/include -I${READLINE_PREFIX}/include -I${LZ4_PREFIX}/include -I${ZSTD_PREFIX}/include" \
-            LDFLAGS="-L${OPENSSL_PREFIX}/lib -L${ICU_PREFIX}/lib -L${READLINE_PREFIX}/lib -L${LZ4_PREFIX}/lib -L${ZSTD_PREFIX}/lib"
-
-          make -j$(sysctl -n hw.ncpu)
-          make install
-
-      - name: Bundle with dylibs
-        run: |
-          BUNDLE=./pg-bundle
-          INSTALL=./pg-install
-          mkdir -p "${BUNDLE}"/{bin,lib,share}
-
-          cp -a "${INSTALL}/bin/"* "${BUNDLE}/bin/"
-          cp -a "${INSTALL}/lib/"* "${BUNDLE}/lib/"
-          cp -a "${INSTALL}/share/"* "${BUNDLE}/share/"
-
-          # Every Mach-O file in the bundle (executables, libpq, extension modules)
-          macho_files() {
-            find "${BUNDLE}/bin" "${BUNDLE}/lib" -type f | while read -r f; do
-              file -b "$f" | grep -q 'Mach-O' && echo "$f"
-            done
-          }
-          # Dependencies that live outside the bundle: Homebrew, or PG's own build prefix
-          is_external() { case "$1" in /opt/homebrew/*|/usr/local/*|*/pg-install/*) return 0;; esac; return 1; }
-
-          # 1. Copy needed dylibs into lib/, including the dylibs *they* need,
-          #    until nothing new turns up. Homebrew links siblings as
-          #    @loader_path/X or @rpath/X (e.g. libicuuc -> libicudata), so those
-          #    are resolved against the directory the parent dylib came from.
-          ORIGINS="${RUNNER_TEMP}/dylib-origins"   # lines: "<name> <source dir>"
-          : > "${ORIGINS}"
-          while :; do
-            added=0
-            for f in $(macho_files); do
-              origin=$(awk -v n="$(basename "$f")" '$1==n {print $2}' "${ORIGINS}")
-              for dep in $(otool -L "$f" | tail -n +2 | awk '{print $1}'); do
-                case "$dep" in
-                  @loader_path/*|@rpath/*) [ -n "$origin" ] || continue; src="${origin}/${dep#*/}" ;;
-                  *) is_external "$dep" || continue; src="$dep" ;;
-                esac
-                name=$(basename "$dep")
-                [ -e "${BUNDLE}/lib/${name}" ] && continue
-                [ -f "$src" ] || { echo "missing dependency $src (needed by $f)" >&2; exit 1; }
-                cp -L "$src" "${BUNDLE}/lib/${name}"
-                chmod u+w "${BUNDLE}/lib/${name}"
-                echo "${name} $(dirname "$src")" >> "${ORIGINS}"
-                echo "bundled ${src}"
-                added=1
-              done
-            done
-            [ "$added" = 1 ] || break
-          done
-
-          # 2. Point every reference at the bundled copy
-          for f in $(macho_files); do
-            case "$f" in "${BUNDLE}/bin/"*) prefix="@executable_path/../lib" ;; *) prefix="@loader_path" ;; esac
-            case "$f" in *.dylib) install_name_tool -id "@rpath/$(basename "$f")" "$f" ;; esac
-            for dep in $(otool -L "$f" | tail -n +2 | awk '{print $1}'); do
-              case "$dep" in
-                @rpath/*) install_name_tool -change "$dep" "${prefix}/${dep#@rpath/}" "$f" ;;
-                *) if is_external "$dep"; then install_name_tool -change "$dep" "${prefix}/$(basename "$dep")" "$f"; fi ;;
-              esac
-            done
-          done
-
-          # 3. Strip, then re-sign: both invalidate the code signature, and
-          #    Apple Silicon refuses to run unsigned code
-          for f in $(macho_files); do
-            strip -x "$f" 2>/dev/null || true
-            codesign --force --sign - "$f"
-          done
-
-          # 4. Verify nothing still points outside the bundle
-          bad=0
-          for f in $(macho_files); do
-            for dep in $(otool -L "$f" | tail -n +2 | awk '{print $1}'); do
-              if is_external "$dep"; then echo "::error::$f still links $dep"; bad=1; fi
-            done
-          done
-          [ "$bad" = 0 ]
-
-          # 5. Smoke test: fail rather than ship a broken bundle
-          "${BUNDLE}/bin/postgres" --version
-          "${BUNDLE}/bin/initdb" -D "${RUNNER_TEMP}/smoke-data" -U postgres --auth=trust -E UTF8 --locale=C --locale-provider=icu --icu-locale=en > /dev/null
-
-          touch "${BUNDLE}/.extracted"
-          "${BUNDLE}/bin/postgres" --version | grep -oE '[0-9]+\.[0-9]+' | head -n1 > "${BUNDLE}/.pg_version"
-
-          # Package
-          mkdir -p dist
-          ARCHIVE="dist/postgresql-${PG_MAJOR}-${{ matrix.target }}.tar.gz"
-          tar -czf "${ARCHIVE}" -C "${BUNDLE}" .
-          echo "Archive: ${ARCHIVE} ($(du -sh "${ARCHIVE}" | cut -f1))"
-          shasum -a 256 "${ARCHIVE}"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pg-${{ env.PG_MAJOR }}-${{ matrix.target }}
-          path: dist/*.tar.gz
-
-  release:
-    needs: [linux, macos]
-    # Release whenever Linux succeeded, whatever happened to macOS.
-    if: ${{ !cancelled() && needs.linux.result == 'success' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-
-      - name: Create checksums
-        run: |
-          cd artifacts
-          sha256sum *.tar.gz > SHA256SUMS
-
-      - name: Detect platforms
-        id: platforms
-        run: |
-          P="Linux (x86_64, aarch64)"
-          MAC=""
-          ls artifacts/*aarch64-apple-darwin.tar.gz >/dev/null 2>&1 && MAC="aarch64"
-          ls artifacts/*x86_64-apple-darwin.tar.gz >/dev/null 2>&1 && MAC="${MAC:+$MAC, }x86_64"
-          [ -n "$MAC" ] && P="$P, macOS ($MAC)"
-          echo "list=$P" >> "$GITHUB_OUTPUT"
-
-      - name: Get PG version
-        id: version
-        run: |
-          # Extract full version from one of the archives
-          # Read from the vanilla Linux x86_64 archive (always built; release requires linux success)
-          PG_FULL=$(tar xzf "artifacts/postgresql-${PG_MAJOR}-x86_64-unknown-linux-gnu.tar.gz" -O ./.pg_version | head -n1)
-          [ -n "$PG_FULL" ] || { echo "could not read .pg_version" >&2; exit 1; }
-          echo "pg_version=${PG_FULL}" >> "$GITHUB_OUTPUT"
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: pg-${{ steps.version.outputs.pg_version }}
-          make_latest: false   # keep the latest-release badge on the postg crate releases (v*)
-          name: PostgreSQL ${{ steps.version.outputs.pg_version }}
-          body: |
-            Portable PostgreSQL ${{ steps.version.outputs.pg_version }} binaries.
-
-            **Platforms:** ${{ steps.platforms.outputs.list }}
-            **Source:** Official PGDG packages (Linux) / compiled from source (macOS)
-            **ICU:** Included (~30MB, provides full collation support)
-
-            ### Usage
-            ```bash
-            mkdir -p ~/.cache/postg/vanilla
-            tar xzf postgresql-17-x86_64-unknown-linux-gnu.tar.gz -C ~/.cache/postg/vanilla
-            ```
-          files: artifacts/*
+          dir=~/.cache/postg/postgresql-${{ matrix.pg_major }}
+          mkdir -p "$dir"
+          tar xzf "dist/postgresql-${{ matrix.pg_major }}-${{ steps.build.outputs.target }}.tar.gz" -C "$dir"
+          POSTG_PG_MAJOR=${{ matrix.pg_major }} cargo test \
+            --test engine_test --test e2e_test --test replication_test -- --include-ignored
