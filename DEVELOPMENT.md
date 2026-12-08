@@ -45,8 +45,9 @@ postg-rs/
 ## Binary Sources
 
 Binaries are extracted from official upstream Docker images:
-- Standard/PgVector: PGDG `postgres:17` and `postgres:18`
+- Standard/PgVector (Linux): PGDG `postgres:<major>` and `pgvector/pgvector:pg<major>` for 17, 18 and 19
 - Spock: `ghcr.io/pgedge/pgedge-postgres`
+- macOS: compiled from source by `scripts/build-pg-macos.sh` (vanilla engine only), with Homebrew dylibs bundled
 
 The `extract-pg-from-docker.sh` script strips docs, headers, and debug symbols, bundles required `.so` files, and rewrites rpaths with `patchelf` for full portability.
 
@@ -101,8 +102,18 @@ postg --engine postgresql shell
 Requires Docker and `patchelf`:
 
 ```bash
-PG_MAJORS="18 17" ./scripts/extract-pg-from-docker.sh
-ENGINE=spock PG_MAJORS="18 17" ./scripts/extract-pg-from-docker.sh
+PG_MAJORS="19 18 17" ./scripts/extract-pg-from-docker.sh
+ENGINE=spock PG_MAJORS="19 18 17" ./scripts/extract-pg-from-docker.sh
 ```
+
+On macOS (Homebrew: `openssl@3 readline icu4c lz4 zstd`):
+
+```bash
+PG_MAJOR=18 TARGET=aarch64-apple-darwin ./scripts/build-pg-macos.sh
+```
+
+To test against local archives, extract one into the cache dir postg uses, `~/.cache/postg/<engine>-<major>`, e.g. `tar xzf dist/postgresql-18-x86_64-unknown-linux-gnu.tar.gz -C ~/.cache/postg/postgresql-18`, then run with `POSTG_PG_MAJOR=18`.
+
+Releases: pushing a `vX.Y.Z` tag runs `release-binaries.yml`, which publishes the Linux and macOS archives, the CLI and `SHA256SUMS` to that release; `postg` X.Y.Z downloads from it. `build-pg-binaries.yml` is a weekly check that builds and tests every version and platform, and publishes nothing.
 
 Output goes to `dist/`.

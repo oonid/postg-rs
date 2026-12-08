@@ -50,17 +50,49 @@ pub fn test(attr: TokenStream, item: TokenStream) -> TokenStream {
     new_sig.inputs.clear();
     let block = &input.block;
 
-    // Simple config parsing (if engine="postgresql-spock" is passed in attr)
-    let mut config_injection = quote! { let mut _postg_config = postg::config::Config::default(); };
-    if !attr.is_empty() {
-        let attr_str = attr.to_string();
-        if attr_str.contains("postgresql-spock") {
-            config_injection = quote! {
-                let mut _postg_config = postg::config::Config::default();
-                _postg_config.engine = postg::config::Engine::PostgresqlSpock;
+    // Attributes: #[postg::test(engine = "postgresql-pgvector", pg_version = 18)]
+    let mut engine = None;
+    let mut pg_version = None;
+    let attr_parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("engine") {
+            let value: syn::LitStr = meta.value()?.parse()?;
+            let variant = match value.value().as_str() {
+                "postgresql" => quote! { Postgresql },
+                "postgresql-without-llvm" => quote! { PostgresqlWithoutLlvm },
+                "postgresql-spock" => quote! { PostgresqlSpock },
+                "postgresql-pgvector" => quote! { PostgresqlPgvector },
+                _ => {
+                    return Err(Error::new_spanned(
+                        &value,
+                        "unknown engine; expected \"postgresql\", \"postgresql-without-llvm\", \
+                         \"postgresql-spock\" or \"postgresql-pgvector\"",
+                    ))
+                }
             };
+            engine = Some(variant);
+            Ok(())
+        } else if meta.path.is_ident("pg_version") {
+            let value: syn::LitInt = meta.value()?.parse()?;
+            pg_version = Some(value.base10_parse::<u32>()?);
+            Ok(())
+        } else {
+            Err(meta.error("unsupported attribute; expected `engine = \"...\"` or `pg_version = N`"))
         }
-    }
+    });
+    parse_macro_input!(attr with attr_parser);
+
+    let set_engine = engine.map(|variant| quote! {
+        _postg_config.engine = postg::config::Engine::#variant;
+    });
+    // Without pg_version, Config::default() leaves it to POSTG_PG_MAJOR / the default
+    let set_pg_version = pg_version.map(|major| quote! {
+        _postg_config.pg_major = Some(#major);
+    });
+    let config_injection = quote! {
+        let mut _postg_config = postg::config::Config::default();
+        #set_engine
+        #set_pg_version
+    };
 
     let expanded = quote! {
         #[tokio::test]

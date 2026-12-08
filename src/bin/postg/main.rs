@@ -51,6 +51,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut config = Config {
         engine,
+        pg_major: cli.pg_version,
         data_dir: cli.data_dir,
         port: cli.port,
         host: cli.host,
@@ -61,6 +62,10 @@ async fn main() -> anyhow::Result<()> {
     if let Some(cache_dir) = cli.cache_dir {
         config.cache_dir = cache_dir;
     }
+
+    // Resolve once up front: stop/status use the binaries without starting,
+    // and a version that conflicts with the data directory should fail here.
+    config.pg_major = Some(config.resolve_pg_major()?);
 
     match cli.command {
         Commands::Start => {

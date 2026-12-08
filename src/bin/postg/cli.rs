@@ -8,6 +8,11 @@ pub struct Cli {
     #[arg(long, default_value = "postgresql")]
     pub engine: EngineArg,
 
+    /// PostgreSQL major version (17, 18, 19). Defaults to $POSTG_PG_MAJOR,
+    /// then the version of an existing data directory, then 17
+    #[arg(long, value_name = "MAJOR")]
+    pub pg_version: Option<u32>,
+
     /// Data directory
     #[arg(long, default_value = "./pgdata")]
     pub data_dir: PathBuf,
