@@ -109,9 +109,14 @@ for PG_MAJOR in $PG_MAJORS; do
 
   if [[ "$ENGINE" == *"without-llvm"* ]]; then
     echo "--- Feature Stripping: Removing LLVM/JIT ---"
-    find "${BUNDLE}/lib" -name "*llvmjit*.so" -delete
-    find "${BUNDLE}/lib" -name "libLLVM*.so*" -delete
-    rm -rf "${BUNDLE}/lib/postgresql/bitcode" || true
+    # lib/ is a symlink into the image layout: the trailing slash makes find
+    # look inside it (without it, nothing was ever removed)
+    find "${BUNDLE}/lib/" \( -name "llvmjit*" -o -name "libLLVM*.so*" \) -delete
+    rm -rf "${BUNDLE}/lib/bitcode" "${BUNDLE}/lib/postgresql/bitcode"
+    if find "${BUNDLE}/lib/" \( -name "llvmjit*" -o -name "libLLVM*" -o -name bitcode \) | grep -q .; then
+      echo "ERROR: LLVM/JIT files left in the without-llvm bundle" >&2
+      exit 1
+    fi
   fi
 
   echo "--- Step 3: Bundling shared libraries ---"
@@ -132,16 +137,36 @@ for PG_MAJOR in $PG_MAJORS; do
   # runners lack liburing, so PG 18/19 bundles shipped without it) and cannot
   # inspect foreign-architecture binaries at all.
   SKIP_RE='^(libc|libm|libdl|libpthread|librt|libresolv|libutil|libanl)\.so|^ld-linux|^libnss_'
-  LIB_DIRS="${ROOTFS}/usr/lib/${DEB_ARCH} ${ROOTFS}/lib/${DEB_ARCH} ${ROOTFS}/usr/lib64 ${ROOTFS}/lib64 ${ROOTFS}/usr/lib ${ROOTFS}/lib ${ROOTFS}/${PG_PATH}/lib"
   elf_files() {
     find "${BUNDLE}/bin/" "${BUNDLE}/lib/" -type f | while read -r f; do
       readelf -h "$f" >/dev/null 2>&1 && echo "$f"
     done
   }
   needed_libs() { readelf -d "$1" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p'; }
+  # Where the image itself finds libraries: the standard directories, those
+  # listed in its /etc/ld.so.conf.d, and the RPATH/RUNPATH of the bundled files
+  # (pgdg's PostGIS uses /usr/geos314/lib64, /usr/proj98/lib64, ...)
+  rootfs_lib_dirs() {
+    echo "${ROOTFS}/usr/lib/${DEB_ARCH} ${ROOTFS}/lib/${DEB_ARCH} ${ROOTFS}/usr/lib64 ${ROOTFS}/lib64 ${ROOTFS}/usr/lib ${ROOTFS}/lib ${ROOTFS}/${PG_PATH}/lib" | tr ' ' '\n'
+    for conf in "${ROOTFS}"/etc/ld.so.conf.d/*.conf; do
+      # absolute symlinks point inside the image, not at this machine
+      if [ -L "$conf" ]; then
+        target=$(readlink "$conf")
+        case "$target" in /*) conf="${ROOTFS}${target}" ;; *) conf="$(dirname "$conf")/${target}" ;; esac
+      fi
+      [ -f "$conf" ] || continue
+      grep -E '^[[:space:]]*/' "$conf" | while read -r d; do echo "${ROOTFS}${d%/}"; done
+    done
+    for f in $(elf_files); do
+      readelf -d "$f" 2>/dev/null | sed -n 's/.*(R\(UN\)\{0,1\}PATH).*\[\(.*\)\]$/\2/p' | tr ':' '\n' \
+        | grep '^/' | while read -r d; do echo "${ROOTFS}${d%/}"; done
+    done
+    return 0   # a grep without matches must not abort the script (pipefail)
+  }
 
   while :; do
     added=0
+    LIB_DIRS=$(rootfs_lib_dirs | sort -u | tr '\n' ' ')
     for lib in $(for f in $(elf_files); do needed_libs "$f"; done | sort -u); do
       if echo "$lib" | grep -qE "$SKIP_RE" || [ -e "${BUNDLE}/lib/$lib" ]; then continue; fi
       # shellcheck disable=SC2086

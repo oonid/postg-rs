@@ -5,6 +5,13 @@ on:
     tags:
       - 'v*.*.*'  # Trigger automatically when you push a tag like v1.0.0
   workflow_dispatch:  # Allow manual triggering from the GitHub UI
+    inputs:
+      release_tag:
+        description: >-
+          Existing release (e.g. v0.2.0) whose PostgreSQL archives and SHA256SUMS should be
+          rebuilt and replaced; its CLI archives are kept. Empty: build only, publish nothing.
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -159,6 +166,21 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Keep the other assets of the release (rebuild of an existing release)
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          # The CLI stays as built from the tag; archives not rebuilt this time
+          # (e.g. a macOS runner was unavailable) stay too, and are checksummed below
+          rm -f artifacts/postg-*-linux.tar.gz
+          for name in $(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep '\.tar\.gz$'); do
+            [ -e "artifacts/$name" ] && continue
+            echo "keeping $name"
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$name" -D artifacts
+          done
+
       - name: Checksums
         run: |
           cd artifacts
@@ -167,9 +189,13 @@ jobs:
           echo "macOS builds: $(ls *-apple-darwin.tar.gz 2>/dev/null | tr '\n' ' ')"
 
       - name: Upload Binaries to GitHub Release
-        # Manual runs from a branch build everything but publish nothing
-        if: startsWith(github.ref, 'refs/tags/')
+        # Tag pushes publish; manual runs publish only into an existing release
+        # named by release_tag; any other run builds everything but publishes nothing
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
           files: artifacts/*
-          generate_release_notes: true
+          overwrite_files: true
+          # keep the existing notes when replacing binaries of a published release
+          generate_release_notes: ${{ inputs.release_tag == '' }}

@@ -116,4 +116,6 @@ To test against local archives, extract one into the cache dir postg uses, `~/.c
 
 Releases: pushing a `vX.Y.Z` tag runs `release-binaries.yml`, which publishes the Linux and macOS archives, the CLI and `SHA256SUMS` to that release; `postg` X.Y.Z downloads from it. `build-pg-binaries.yml` is a weekly check that builds and tests every version and platform, and publishes nothing.
 
+To replace the binaries of an already published release (e.g. after fixing a build script), run `release-binaries.yml` manually from `master` with `release_tag` set (e.g. `v0.2.0`): it rebuilds and replaces the PostgreSQL archives and `SHA256SUMS`, and keeps the release's CLI archives and notes. The tag and the crate stay as they are.
+
 Output goes to `dist/`.
