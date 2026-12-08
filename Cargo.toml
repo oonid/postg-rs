@@ -6,7 +6,6 @@ license = "MIT"
 authors = ["Oonid <oonid@github.com>"]
 description = "Embedded PostgreSQL manager for Rust"
 repository = "https://github.com/oonid/postg-rs"
-homepage = "https://github.com/oonid/postg-rs"
 keywords = ["postgresql", "embedded", "database", "testing", "parquet"]
 categories = ["database", "development-tools::testing"]
 readme = "README.md"
