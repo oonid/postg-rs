@@ -5,7 +5,7 @@
 Embedded PostgreSQL for Rust.
 
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange.svg)](#)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17%20%7C%2018-blue.svg)](#)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17%20%7C%2018%20%7C%2019-blue.svg)](#)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](#)
 
 </div>
@@ -32,7 +32,7 @@ Supports Spock multi-master replication, pgvector, and Parquet import/export.
 
 ```toml
 [dependencies]
-postg = "0.1.7"
+postg = "0.2.0"
 ```
 
 ### Library Usage
@@ -67,11 +67,29 @@ async fn my_test(db: postg::engine::Postg) {
 }
 ```
 
-Engine selection:
+Engine and PostgreSQL version selection:
 ```rust
 #[postg::test(engine = "postgresql-spock")]
 async fn spock_test(db: postg::engine::Postg) { /* ... */ }
+
+#[postg::test(engine = "postgresql-pgvector", pg_version = 18)]
+async fn pgvector_18_test(db: postg::engine::Postg) { /* ... */ }
 ```
+
+### PostgreSQL Version
+
+PostgreSQL 17, 18 and 19 are supported. The version is chosen in this order:
+
+1. `Config::pg_major` (`--pg-version` in the CLI, `pg_version = N` in `#[postg::test]`)
+2. the `POSTG_PG_MAJOR` environment variable
+3. the version of an existing data directory (its `PG_VERSION` file), so a data directory keeps working
+4. the default, PostgreSQL 17
+
+```rust
+let config = Config { pg_major: Some(18), ..Config::default() };
+```
+
+Requesting a version that differs from an existing data directory is an error: PostgreSQL cannot open a data directory from another major version (migrate with `pg_dump`/`pg_upgrade`). Binaries are cached per engine and version in `~/.cache/postg/<engine>-<major>`, and downloaded from the GitHub release matching the crate version (override with `POSTG_DOWNLOAD_URL`), verified against its `SHA256SUMS`.
 
 ---
 
@@ -130,7 +148,7 @@ postg --engine postgresql-spock sync status
 |---|---|---|
 | Linux | x86_64 | ✅ |
 | Linux | aarch64 | ✅ |
-| macOS | x86_64 / Apple Silicon | ✅ |
+| macOS | x86_64 / Apple Silicon | ✅ `postgresql` engine only |
 | Windows | — | ❌ |
 
 ---

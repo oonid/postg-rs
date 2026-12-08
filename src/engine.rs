@@ -15,6 +15,10 @@ pub struct Postg {
 
 impl Postg {
     pub async fn start(mut config: Config) -> Result<Self> {
+        // Pin the major version once, so every later path lookup agrees
+        let pg_major = config.resolve_pg_major()?;
+        config.pg_major = Some(pg_major);
+        tracing::info!("using {} {}", config.engine, pg_major);
         crate::payload::extract_payload(&config, None).await?;
 
         // Resolve ephemeral port
@@ -57,6 +61,13 @@ impl Postg {
 
     pub fn port(&self) -> u16 {
         self.config.port
+    }
+
+    /// PostgreSQL major version this instance runs.
+    pub fn pg_major(&self) -> u32 {
+        self.config
+            .pg_major
+            .unwrap_or(crate::config::DEFAULT_PG_MAJOR)
     }
 
     pub fn config(&self) -> &Config {
