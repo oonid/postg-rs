@@ -6,11 +6,12 @@ on:
       - 'v*.*.*'  # Trigger automatically when you push a tag like v1.0.0
   workflow_dispatch:  # Allow manual triggering from the GitHub UI
 
+permissions:
+  contents: read
+
 jobs:
-  build-and-release:
+  linux:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     env:
       PRUNE_IMAGES: "1"   # delete each docker image after extraction to save disk
 
@@ -101,13 +102,74 @@ jobs:
           tar -czf "postg-${GITHUB_REF_NAME//\//-}-aarch64-linux.tar.gz" postg
           rm postg
 
+      - name: Collect release files
+        run: |
+          mkdir -p out
+          mv dist/*.tar.gz postg-*-linux.tar.gz out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: out/*.tar.gz
+          compression-level: 0   # already gzipped
+          retention-days: 3
+
+  # macOS: PostgreSQL compiled from source (vanilla engine only). Optional:
+  # GitHub's macOS (especially arm64) capacity is limited, so a missing macOS
+  # build must not block the release; the platform is then simply absent.
+  macos:
+    continue-on-error: true
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]   # Apple Silicon, Intel (last x86_64 image, until Aug 2027)
+        pg_major: [19, 18, 17]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install openssl@3 readline icu4c lz4 zstd
+
+      - name: Build PostgreSQL ${{ matrix.pg_major }}
+        id: build
+        run: |
+          TARGET="$(uname -m | sed 's/arm64/aarch64/')-apple-darwin"
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          PG_MAJOR=${{ matrix.pg_major }} TARGET=$TARGET OUTPUT_DIR=./dist ./scripts/build-pg-macos.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.pg_major }}-${{ steps.build.outputs.target }}
+          path: dist/*.tar.gz
+          compression-level: 0
+          retention-days: 3
+
+  release:
+    needs: [linux, macos]
+    # Release whenever Linux succeeded, whatever happened to macOS
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz > SHA256SUMS   # postg verifies downloads against this
+          ls -lh
+          echo "macOS builds: $(ls *-apple-darwin.tar.gz 2>/dev/null | tr '\n' ' ')"
+
       - name: Upload Binaries to GitHub Release
         # Manual runs from a branch build everything but publish nothing
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/*.tar.gz
-            postg-${{ github.ref_name }}-x86_64-linux.tar.gz
-            postg-${{ github.ref_name }}-aarch64-linux.tar.gz
+          files: artifacts/*
           generate_release_notes: true
