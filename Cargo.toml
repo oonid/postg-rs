@@ -10,6 +10,8 @@ homepage = "https://github.com/oonid/postg-rs"
 keywords = ["postgresql", "embedded", "database", "testing", "parquet"]
 categories = ["database", "development-tools::testing"]
 readme = "README.md"
+# CI workflows and binary build scripts are not part of the library
+exclude = [".github/", "scripts/"]
 
 [dependencies]
 tokio = { version = "1", features = ["full", "macros", "rt-multi-thread"] }
