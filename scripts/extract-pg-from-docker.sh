@@ -210,7 +210,21 @@ for PG_MAJOR in $PG_MAJORS; do
   find "${BUNDLE}/bin/" "${BUNDLE}/lib/" -type f -exec strip --strip-unneeded {} 2>/dev/null \;
 
   echo "--- Step 6: Writing metadata ---"
-  PG_FULL_VERSION=$("${BUNDLE}/bin/postgres" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 || echo "${PG_MAJOR}")
+  # Run the binary when it can run here; a binary for another architecture (arm64 built on an
+  # x86_64 runner) cannot, so read the version string compiled into it ("PostgreSQL 19.0 ...").
+  VERSION_LINE=$("${BUNDLE}/bin/postgres" --version 2>/dev/null | sed -n 1p || true)
+  if [ -z "${VERSION_LINE}" ]; then
+    VERSION_LINE=$(strings "${BUNDLE}/bin/postgres" | grep -m1 -E '^PostgreSQL [0-9]' || true)
+  fi
+  PG_FULL_VERSION=$(printf '%s\n' "${VERSION_LINE}" | sed -nE '1s/^[^0-9]*([0-9]+\.[0-9]+).*/\1/p')
+  if [ -z "${PG_FULL_VERSION}" ]; then
+    echo "::warning::could not read the PostgreSQL version of ${ENGINE} ${PG_MAJOR} ${ARCH_LABEL}; writing ${PG_MAJOR}"
+    PG_FULL_VERSION="${PG_MAJOR}"
+  elif [ "${PG_FULL_VERSION%%.*}" != "${PG_MAJOR}" ]; then
+    echo "ERROR: ${IMAGE} contains PostgreSQL ${PG_FULL_VERSION}, expected major ${PG_MAJOR}" >&2
+    exit 1
+  fi
+  echo "PostgreSQL version: ${PG_FULL_VERSION}"
   echo "${PG_FULL_VERSION}" > "${BUNDLE}/.pg_version"
   touch "${BUNDLE}/.extracted"
 
